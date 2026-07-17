@@ -35,7 +35,7 @@ policy:
     env_vars:
       PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
     scheduler:
-      lr_decay_iters: 969   # ~330 steps/epoch x 3; verify_and_fix_config will correct
+      lr_decay_iters: 963   # ~330 steps/epoch x 3; verify_and_fix_config will correct
       lr_warmup_iters: 97   # ~10% warmup; verify_and_fix_config will correct
 
 data:

@@ -1,0 +1,226 @@
+defaults: sft.yaml
+
+# 27B stage-1 VObs SFT on the combined bigger mix (stage1_vobs_bigger_mix_2906), to re-attempt
+# EXP-B GATE-B's model-obs arm (currently 45.07 err-F1 vs the 55.1 target, using the 4B stage-1
+# line's obs; hypothesis: the 4B stage-1 model's observations aren't clean enough). See
+# handoff ~/.claude/handoffs/2026-07-06_bigger_vobs_stage1_27b_handoff.md and
+# ~/.claude/projects/-home-sgsilva/memory/projects/project_vobs_oracle_cot_unknown_1806.md.
+#
+# TARGET dataset: /mnt/data/sgsilva/datasets/1806/stage1_vobs_bigger_mix_2906 (174,287 rows) —
+# 8 harmonized sources: 4 2906 VObs schema/dedup variants (categorical/angle x multi-Q/1Q,
+# 104,091 rows) + mix_12k_2906 train unfiltered (13,900) + 1105-binary converted to messages
+# (20,738) + llm_fms_reasoning_judged pass-only (15,558) + repfe_comparison stage-2 severity
+# dataset stratified-sampled to 20k (multi-task target — the model ALSO learns stage-2 severity
+# analysis from this source, not just stage-1 Q/A). Gated (--stage raw --check-laterality):
+# 2 FAIL + 1 dup WARN, all investigated and accepted as benign pre-existing source properties
+# (llm_fms has no exercise_id/fps by nature; the "dup" rows are a text-only match false positive
+# on the per-question-exploded schema, each row still has distinct video). 0/30 laterality
+# mismatches. No dedicated test split shipped with the mix — validation is carved from train
+# via split_validation_size (Sandra's call, 2026-07-07), NOT a separate data.validation block
+# (avoids the split_validation_size + explicit validation leak bug, fixed 2026-07-04, re-verified
+# still fixed in thrive_vlm.py this session — native_val_dataset path only fires when
+# data.validation IS set, so omitting it keeps the safe train_test_split path).
+#
+# PARAMS:
+#   - Base model = raw Qwen3.5-27B, NOT warm-started (Sandra confirmed explicitly — see handoff).
+#   - Topology: 4-node x8 GPU, TP=4 PP=1 -> DP=8 (the proven-fast June-3/EXP-B pattern — video SFT
+#     is data-bound, single-node is a measured 2.4x/step slowdown). Do NOT default to single-node.
+#   - attention_backend: "auto", NOT "flash" (flash is FATAL on 27B/B300 — head_dim 256 has no
+#     flash support on sm103, pins both fused+unfused off -> step-1 crash, bit EXP-B's first
+#     launch attempt jobs 107277/107448).
+#   - thinkOFF (no enable_thinking field / chat_template_kwargs override) — matches the current
+#     4B stage-1 line (direct Q/A answers, no <think>); default per the handoff since the EXP-B
+#     gap diagnosis doesn't tell us whether stage-1 CoT would help or just add cost.
+#   - max_total_sequence_length 65536: fresh audit on THIS dataset (not copied blindly from EXP-B)
+#     — num_frames p50 24 / p90 50 / p95 78 / p99 326 / max 571 (full scan, 174,287 rows); text
+#     tokens (400-sample, 27B tokenizer) p50 217 / p90 812 / p95 1548 / p99 2269 / max 6189.
+#     Estimated waste at 320 vision-tok/frame (EXP-B's empirical rate): 32784 -> 4.20% rows
+#     exceed; 65536 -> 2.53% exceed (near-identical to EXP-B's own 2.6-3.2% at 65536) -> use 65536.
+#   - lr 5e-6 cosine / 3 epochs / GBS 32: anchored to the EXP-B/June-3 frozen block, unchanged
+#     (never swept; this run's treatment is the data mix, not hyperparameters).
+#
+# Step math (verify_and_fix_config will recompute precisely):
+#   train rows (98% of 174,287): ~170,801   steps/epoch: ~5,337   3 epochs: ~16,011 steps
+#   lr_decay_iters: ~16,011   lr_warmup_iters: ~1,601 (10%)   save_period: ~5,337 (per epoch)
+
+sft:
+  max_num_epochs: 3
+  max_num_steps: 1000000
+  val_period: 1780           # ~3x per epoch
+  val_batches: 8
+  val_global_batch_size: 16
+  val_micro_batch_size: 1
+  val_at_start: false
+  seed: 42
+
+checkpointing:
+  enabled: true
+  checkpoint_dir: "/mnt/data/sgsilva/checkpoints/sft_qwen35_27b_stage1_vobs_bigger_mix_2906"
+  metric_name: "val:val_loss"
+  higher_is_better: false
+  keep_top_k: 3
+  save_period: 5337          # save at end of each epoch
+  checkpoint_must_save_by: null
+
+policy:
+  model_name: /mnt/data/shared/models/Qwen3.5-27B/
+  tokenizer:
+    name: ${policy.model_name}
+    chat_template: null
+  train_global_batch_size: 32
+  train_micro_batch_size: 1
+  max_total_sequence_length: 65536
+  precision: "bfloat16"
+
+  offload_optimizer_for_logprob: false
+
+  dtensor_cfg:
+    enabled: false
+
+  dynamic_batching:
+    enabled: false
+
+  sequence_packing:
+    enabled: false
+    train_mb_tokens: ${mul:${policy.max_total_sequence_length}, ${policy.train_micro_batch_size}}
+    algorithm: "modified_first_fit_decreasing"
+    sequence_length_round: 64
+
+  make_sequence_length_divisible_by: ${policy.megatron_cfg.tensor_model_parallel_size}
+  max_grad_norm: 1.0
+  optimizer: null
+  scheduler: null
+
+  megatron_cfg:
+    enabled: true
+    empty_unused_memory_level: 1
+    activation_checkpointing: true
+    tensor_model_parallel_size: 4
+    pipeline_model_parallel_size: 1
+    expert_tensor_parallel_size: 1
+    expert_model_parallel_size: 1
+    sequence_parallel: true
+    context_parallel_size: 1
+    pipeline_dtype: ${policy.precision}
+    num_layers_in_first_pipeline_stage: null
+    num_layers_in_last_pipeline_stage: null
+    freeze_moe_router: false
+    moe_router_dtype: "fp64"
+    moe_router_load_balancing_type: "none"
+    moe_router_bias_update_rate: 0.0
+    moe_permute_fusion: false
+    moe_token_dispatcher_type: "alltoall"
+    moe_grouped_gemm: true
+    moe_per_layer_logging: false
+    apply_rope_fusion: false
+    bias_activation_fusion: true
+    # "auto", NOT "flash" — see header note; the 27B language decoder (head_dim 256) has NO
+    # flash support on B300/sm103. "flash" is only safe on 4B (head_dim 128).
+    attention_backend: "auto"
+    defer_fp32_logits: false
+
+    optimizer:
+      optimizer: "adam"
+      lr: 5e-6
+      min_lr: 5e-7
+      weight_decay: 0.01
+      bf16: true
+      fp16: false
+      params_dtype: "float32"
+      adam_beta1: 0.9
+      adam_beta2: 0.98
+      adam_eps: 1e-8
+      sgd_momentum: 0.9
+      use_distributed_optimizer: true
+      use_precision_aware_optimizer: true
+      clip_grad: ${policy.max_grad_norm}
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+
+    scheduler:
+      start_weight_decay: ${policy.megatron_cfg.optimizer.weight_decay}
+      end_weight_decay: ${policy.megatron_cfg.optimizer.weight_decay}
+      weight_decay_incr_style: "constant"
+      lr_decay_style: "cosine"
+      lr_decay_iters: 16011   # 3 epochs * ~5337 steps; verify_and_fix_config will correct
+      lr_warmup_iters: 1602   # ~10% of decay
+      lr_warmup_init: 0
+
+    distributed_data_parallel_config:
+      grad_reduce_in_fp32: false
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+      average_in_collective: true
+      use_custom_fsdp: false
+      data_parallel_sharding_strategy: "optim_grads_params"
+
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+
+data:
+  _override_: true
+  max_input_seq_length: ${policy.max_total_sequence_length}
+  add_bos: true
+  add_eos: true
+  add_generation_prompt: false
+  shuffle: true
+  num_workers: 8
+  seed: 42
+  train:
+    dataset_name: thrive-vlm-sft
+    data_path: /mnt/data/sgsilva/datasets/1806/stage1_vobs_bigger_mix_2906_train
+    split: train
+    split_validation_size: 0      # physically pre-split file (170,801 rows) — no derived val
+                                    # needed/wanted here. Relying on thrive_vlm.py's per-entry
+                                    # train_test_split (train split_validation_size=0 + a
+                                    # separate validation entry re-deriving from the SAME
+                                    # unsplit path) was tried first and found to LEAK: the
+                                    # train entry with split_validation_size=0 uses the FULL
+                                    # dataset with no exclusion, so the separately-derived
+                                    # validation fraction ends up in BOTH train and val
+                                    # (caught 2026-07-07 before launch). Fixed by physically
+                                    # splitting into two on-disk datasets instead
+                                    # (tmp/_campaign/202607_split_stage1_vobs_bigger_mix_train_val.py,
+                                    # train_test_split(test_size=0.02, seed=42) — same seed/split
+                                    # logic, just applied ONCE and materialized, not re-derived
+                                    # independently per config entry).
+  validation:
+    dataset_name: thrive-vlm-sft
+    data_path: /mnt/data/sgsilva/datasets/1806/stage1_vobs_bigger_mix_2906_val
+    split: train                  # the _val file IS the validation set already — loader
+                                    # convention here is split:train meaning "use this whole
+                                    # file's train view" (thrive_vlm.py's single-Dataset path),
+                                    # not a claim it's training data.
+    split_validation_size: 0      # already a pure held-out file; no further split needed.
+  default:
+    prompt_file: null
+    system_prompt_file: null
+    processor: "sft_processor"
+    skip_missing_local_media_filter: true
+    roles_to_train_on: ["assistant"]
+
+logger:
+  log_dir: "logs/sft_qwen35_27b_stage1_vobs_bigger_mix_2906"
+  wandb_enabled: false
+  tensorboard_enabled: true
+  mlflow_enabled: false
+  swanlab_enabled: false
+  monitor_gpus: true
+  wandb:
+    project: "nemo-rl"
+    name: "sft_qwen35_27b_stage1_vobs_bigger_mix_2906"
+  swanlab:
+    project: "nemo-rl"
+    name: "sft_qwen35_27b_stage1_vobs_bigger_mix_2906"
+  tensorboard:
+    log_dir: "logs/sft_qwen35_27b_stage1_vobs_bigger_mix_2906"
+  mlflow:
+    experiment_name: "nemo-rl"
+    run_name: "sft_qwen35_27b_stage1_vobs_bigger_mix_2906"
+  gpu_monitoring:
+    collection_interval: 10
+    flush_interval: 10
+
+cluster:
+  gpus_per_node: 8
+  num_nodes: 4

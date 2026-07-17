@@ -1,0 +1,293 @@
+defaults: sft.yaml
+
+# 27B stage-1 VObs SFT v2 — re-run of sft_qwen35_27b_stage1_vobs_bigger_mix_2906 (which produced
+# qwen35-27b-stage1-vobs-bigger-mix-2906-sft-step5337, cancelled after epoch 1) on a CORRECTED
+# mix. Sandra's 2026-07-16 request: exclude LLM-FMS entirely, and rebuild the repetition-analysis
+# (repfe_comparison) component from the updated 1806_after_format_review_diverse_reasoning cohort.
+# See ~/.claude/projects/-home-sgsilva/memory/projects/project_vobs_oracle_cot_unknown_1806.md.
+#
+# TARGET dataset: /mnt/data/sgsilva/datasets/1806/stage1_vobs_bigger_mix_2906_v2 (158,024 rows) —
+# 7 harmonized sources (v1's 8 minus llm_fms): 4 2906 VObs schema/dedup variants
+# (categorical/angle x multi-Q/1Q, 104,024 rows, min-1s-filtered) + mix_12k_2906 train unfiltered
+# (13,900) + 1105-binary converted to messages (20,738) + repfe_comparison_nothink_20k_v2 (19,481).
+#
+# WHAT CHANGED FROM v1:
+#   - llm_fms_reasoning_judged_passonly (15,558 rows) DROPPED ENTIRELY (Sandra's call — no
+#     replacement, no partial inclusion).
+#   - repfe_comparison component REBUILT from scratch: v1's source
+#     (1806_after_format_review_diverse_reasoning_merged_rep_fe_comparison/train) no longer exists
+#     — pmartins reorganized the 1806_after_format_review_diverse_reasoning cohort, splitting it
+#     into repetitions_train/repetition_comparisons_train/full_exercise_train AND fixing the
+#     16-frame-cap defect root-caused 2026-07-09 (v1's component #8 was 100% capped at <=16
+#     frames; v2's num_frames now range up to 474/499/402, mean ~40/268/34).
+#   - Found+fixed during rebuild: all 3 new sources carry 3x version_index reasoning-trace variants
+#     per unique rep (same video+answer, different <think> only) — collapsed to true duplicates
+#     after <think>-stripping. Deduped to 1 row/unique rep BEFORE any further processing
+#     (58,527 -> 19,509 rows). See tmp/_campaign/202607_v2_strip_think_merge_repfe_1806.py.
+#   - Exercise/difficulty balance (Sandra's explicit request, 2026-07-16): repfe component's
+#     per-dataset_type exercise_id concentration capped to ~5% (was up to 5.4% pre-cap on
+#     `comparison`/exercise 10024); difficulty proxies (error_pattern / comparison_verdict)
+#     reported, not independently stratified (no sampling-down needed post-dedup). 19,509 -> 19,481
+#     after cap. See tmp/_campaign/202607_v2_sample_20k_repfe_balanced.py.
+#   - 1/3 (categorical/angle k5majority) row counts reflect the 2026-07-10 min-1s filter already
+#     applied on disk (10,559 -> 10,466 each) — v1's EXPECTED_ROWS constant predated that filter;
+#     fixed in the builder, no behavior change (same files, just a stale assertion).
+#   - Gate (validate_dataset_readiness.py --stage raw --family stage1_vobs_bigger_mix_2906
+#     --check-laterality) on the final v2 mix: same FAIL/WARN shape as v1's accepted pass —
+#     exercise_id empty 1,031/158,024 (mix_12k_2906 text rows, no exercise concept, same as v1);
+#     6,822 exact-dup WARN (dominant cause: vobs_categorical_k5majority_1q text-only matches on
+#     distinct media, same accepted v1 pattern; ~1,669 from the new repfe component, spot-checked
+#     to distinct rep_index/media within a session — genuine "many clean reps share boilerplate
+#     text" cases, not a dedup miss); 0/30 laterality mismatches. NEW (not in v1's gate): 12-14
+#     rows in mix_12k_2906's task2_2906 family carry a leaked teacher meta-commentary artifact
+#     (multiple <think> blocks / stray <answer> tags) — confirmed PRE-EXISTING in the raw
+#     mix_12k_2906 source (untouched by this rebuild), out of scope here, flagged for a future
+#     mix_12k_2906 cleanup pass.
+#   - No dedicated test split shipped with the mix — validation is carved from train via a
+#     physical pre-split (same leak-avoidance rationale as v1, unchanged).
+#
+# PARAMS (unchanged from v1 except where noted):
+#   - Base model = raw Qwen3.5-27B, NOT warm-started (Sandra confirmed explicitly, 2026-07-16 —
+#     apples-to-apples vs step5337, isolating the data-mix change as the only variable).
+#   - Topology: 4-node x8 GPU, TP=4 PP=1 -> DP=8 (unchanged — video SFT is data-bound).
+#   - attention_backend: "auto", NOT "flash" (unchanged — flash is FATAL on 27B/B300, head_dim 256
+#     has no flash support on sm103).
+#   - thinkOFF (unchanged — matches the 4B stage-1 line, direct Q/A + structured stage-2 answers,
+#     no <think>).
+#   - max_total_sequence_length 49152 (LOWERED post-crash 2026-07-17, was 65536 at launch): job
+#     116754 CUDA-OOM'd at step 1714/4839 (GPU 98.2% util, only 9.18GiB slack — genuine capacity
+#     pressure, not the expandable_segments fragmentation bug, which was already set and didn't
+#     help). Root cause: v2's frame-count distribution shifted vs v1 after the repfe frame-cap fix
+#     — full-scan num_frames p50 29/p90 59/p95 161/p99 336/max 571 (v1 was p50 24/p90 50/p95
+#     78/p99 326/max 571) — a much higher density of moderately-long rows raises the odds a
+#     GBS=32 batch stacks enough to spike peak activation memory. 49152 is a 25% cut; truncated
+#     +zero-loss rows rise only 3.62%->5.11% of train (distribution is heavily right-skewed — most
+#     "long" rows already blow past 65536 anyway, e.g. p99=336 frames~108k tokens at the 320
+#     vision-tok/frame empirical rate). step_1600 (saved cleanly before the crash) is the resume
+#     point; confirmed clean at 49152 in job 117522 (reached step 1601, no errors) before being
+#     cancelled for the 1-epoch config attempt below.
+#   - lr 5e-6 cosine / GBS 32: anchored to the EXP-B/June-3 frozen block, unchanged.
+#
+# EFFECTIVELY 1 EPOCH, via config-3-epoch + manual stop (2026-07-17, Sandra's call): tried
+# reworking the config to a real 1-epoch schedule (max_num_epochs=1, lr_decay_iters=4839,
+# lr_warmup_iters=484) so the run would target exactly 1 epoch instead of committing to 3 upfront
+# — job 117524 CRASHED INSTANTLY on resume: Megatron's checkpoint loader does a STRICT equality
+# assert on lr_warmup_steps between the config and the checkpoint's saved scheduler state
+# (`AssertionError: OptimizerParamScheduler: class input value 15488 and checkpoint value 46464
+# for warmup iterations do not match` — units are consumed-SAMPLES = steps*GBS32, i.e. 484*32 vs
+# 1452*32). A checkpoint is LOCKED to the schedule it was saved under; you cannot resume into a
+# different lr_decay_iters/lr_warmup_iters. Reverted to the ORIGINAL 3-epoch schedule below
+# (matches step_1600's saved scheduler state exactly) — same approach v1 used: let it run under
+# the full 3-epoch config, Sandra stops it manually after epoch 1 (step 4839) once curves look
+# good, same as job 109701 -> step5337.
+#
+# Step math (verify_and_fix_config will recompute precisely):
+#   train rows (98% of 158,024): 154,863   steps/epoch: ~4,839   3 epochs: ~14,517 steps
+#   lr_decay_iters: ~14,517   lr_warmup_iters: ~1,452 (10%)   save_period: 400 (periodic, NOT
+#   steps_per_epoch — see eviction-safety note below)
+
+sft:
+  max_num_epochs: 3          # kept at 3 -- see note above; STOP MANUALLY after epoch 1
+                               # (step ~4839) once curves look good, same as v1/job 109701
+  max_num_steps: 1000000
+  val_period: 400            # == save_period, so EVERY checkpoint has a val_loss computed at that
+                               # exact step -- keep_top_k (ranked by val:val_loss) tracks genuinely
+                               # best, never stale. (Earlier val_period=1600 was wrong: only every
+                               # 4th save landed on a fresh val, the other 3/4 still ranked stale --
+                               # save_period must be a multiple of val_period, not the reverse.)
+  val_batches: 8
+  val_global_batch_size: 16
+  val_micro_batch_size: 1
+  val_at_start: false
+  val_at_end: true           # guarantee a val at the TRUE final step (14517) regardless of the
+                               # periodic val_period grid. 4839 (steps/epoch) has no small divisor
+                               # near 400 (factors: 1, 3, 1613, 4839 only) so periodic val can't
+                               # land exactly on epoch boundaries (incl. the manual-stop point
+                               # ~4839) while staying eviction-safe; val_at_end covers the run's
+                               # TRUE end (if it ever gets there) so the final checkpoint always
+                               # has val metrics for get_best_checkpoint_path(). Since Sandra plans
+                               # to stop manually around step ~4839, the nearest periodic val/save
+                               # (step 4800, within 39 steps) is what she'll actually see/use.
+  seed: 42
+
+checkpointing:
+  enabled: true
+  checkpoint_dir: "/mnt/data/sgsilva/checkpoints/sft_qwen35_27b_stage1_vobs_bigger_mix_2906_v2"
+  metric_name: "val:val_loss"
+  higher_is_better: false
+  keep_top_k: 3
+  # save_period 400 (~every 3h at observed ~25-30s/step on job 116690's first 23 steps), NOT
+  # steps_per_epoch (4839 = ~31h) — a once-per-epoch cadence on a ~93h/3-epoch run risks losing an
+  # entire epoch to eviction with zero checkpoint to resume from (see feedback_long_runs_need_resume.md,
+  # job 76407 total-loss war story). keep_top_k below caps disk from the higher save frequency.
+  save_period: 400
+  checkpoint_must_save_by: null
+
+policy:
+  model_name: /mnt/data/shared/models/Qwen3.5-27B/
+  tokenizer:
+    name: ${policy.model_name}
+    chat_template: null
+  train_global_batch_size: 32
+  train_micro_batch_size: 1
+  # 49152 (was 65536, dropped POST-CRASH 2026-07-17): job 116754 CUDA-OOM'd at step 1714/4839
+  # (GPU 98.2% util, only 9.18GiB slack -- genuine capacity pressure, not the fragmentation bug
+  # expandable_segments normally fixes; that flag was already set and didn't help). Root cause:
+  # v2's frame-count distribution shifted vs v1 after fixing the 16-frame cap on the repfe source
+  # (p95 78->161 frames) -- a much higher density of moderately-long rows raises the odds a GBS=32
+  # batch stacks several of them and spikes peak activation memory. 49152 is a 25% cut; truncated
+  # +zero-loss rows rise only 3.62%->5.11% of train (distribution is heavily right-skewed -- most
+  # "long" rows already blow past 65536 anyway, e.g. p99=336 frames~108k tokens). step_1600
+  # checkpoint (saved cleanly before the crash) is the resume point.
+  max_total_sequence_length: 49152
+  precision: "bfloat16"
+
+  offload_optimizer_for_logprob: false
+
+  dtensor_cfg:
+    enabled: false
+
+  dynamic_batching:
+    enabled: false
+
+  sequence_packing:
+    enabled: false
+    train_mb_tokens: ${mul:${policy.max_total_sequence_length}, ${policy.train_micro_batch_size}}
+    algorithm: "modified_first_fit_decreasing"
+    sequence_length_round: 64
+
+  make_sequence_length_divisible_by: ${policy.megatron_cfg.tensor_model_parallel_size}
+  max_grad_norm: 1.0
+  optimizer: null
+  scheduler: null
+
+  megatron_cfg:
+    enabled: true
+    empty_unused_memory_level: 1
+    activation_checkpointing: true
+    tensor_model_parallel_size: 4
+    pipeline_model_parallel_size: 1
+    expert_tensor_parallel_size: 1
+    expert_model_parallel_size: 1
+    sequence_parallel: true
+    context_parallel_size: 1
+    pipeline_dtype: ${policy.precision}
+    num_layers_in_first_pipeline_stage: null
+    num_layers_in_last_pipeline_stage: null
+    freeze_moe_router: false
+    moe_router_dtype: "fp64"
+    moe_router_load_balancing_type: "none"
+    moe_router_bias_update_rate: 0.0
+    moe_permute_fusion: false
+    moe_token_dispatcher_type: "alltoall"
+    moe_grouped_gemm: true
+    moe_per_layer_logging: false
+    apply_rope_fusion: false
+    bias_activation_fusion: true
+    # "auto", NOT "flash" — see header note; the 27B language decoder (head_dim 256) has NO
+    # flash support on B300/sm103. "flash" is only safe on 4B (head_dim 128).
+    attention_backend: "auto"
+    defer_fp32_logits: false
+
+    optimizer:
+      optimizer: "adam"
+      lr: 5e-6
+      min_lr: 5e-7
+      weight_decay: 0.01
+      bf16: true
+      fp16: false
+      params_dtype: "float32"
+      adam_beta1: 0.9
+      adam_beta2: 0.98
+      adam_eps: 1e-8
+      sgd_momentum: 0.9
+      use_distributed_optimizer: true
+      use_precision_aware_optimizer: true
+      clip_grad: ${policy.max_grad_norm}
+      optimizer_cpu_offload: true
+      optimizer_offload_fraction: 1.0
+
+    scheduler:
+      start_weight_decay: ${policy.megatron_cfg.optimizer.weight_decay}
+      end_weight_decay: ${policy.megatron_cfg.optimizer.weight_decay}
+      weight_decay_incr_style: "constant"
+      lr_decay_style: "cosine"
+      lr_decay_iters: 14517   # 3 epochs; MUST match step_1600's saved scheduler state exactly
+                               # (Megatron hard-asserts on resume — see header note)
+      lr_warmup_iters: 1452   # ~10% of decay; same constraint
+      lr_warmup_init: 0
+
+    distributed_data_parallel_config:
+      grad_reduce_in_fp32: false
+      overlap_grad_reduce: false
+      overlap_param_gather: false
+      average_in_collective: true
+      use_custom_fsdp: false
+      data_parallel_sharding_strategy: "optim_grads_params"
+
+    env_vars:
+      PYTORCH_CUDA_ALLOC_CONF: "expandable_segments:True"
+
+data:
+  _override_: true
+  max_input_seq_length: ${policy.max_total_sequence_length}
+  add_bos: true
+  add_eos: true
+  add_generation_prompt: false
+  shuffle: true
+  num_workers: 8
+  seed: 42
+  train:
+    dataset_name: thrive-vlm-sft
+    data_path: /mnt/data/sgsilva/datasets/1806/stage1_vobs_bigger_mix_2906_v2_train
+    split: train
+    split_validation_size: 0      # physically pre-split file (154,863 rows) — no derived val
+                                    # needed/wanted here (same leak-avoidance rationale as v1: a
+                                    # thrive_vlm.py per-entry train_test_split with
+                                    # split_validation_size=0 on the train entry uses the FULL
+                                    # dataset with no exclusion, so a separately-derived validation
+                                    # fraction ends up in BOTH train and val — fixed by physically
+                                    # splitting into two on-disk datasets instead,
+                                    # tmp/_campaign/202607_split_stage1_vobs_bigger_mix_train_val.py
+                                    # SRC/OUT_TRAIN/OUT_VAL args, train_test_split(test_size=0.02,
+                                    # seed=42) — same seed/split logic as v1, applied ONCE).
+  validation:
+    dataset_name: thrive-vlm-sft
+    data_path: /mnt/data/sgsilva/datasets/1806/stage1_vobs_bigger_mix_2906_v2_val
+    split: train                  # the _val file IS the validation set already — loader
+                                    # convention here is split:train meaning "use this whole
+                                    # file's train view" (thrive_vlm.py's single-Dataset path),
+                                    # not a claim it's training data.
+    split_validation_size: 0      # already a pure held-out file; no further split needed.
+  default:
+    prompt_file: null
+    system_prompt_file: null
+    processor: "sft_processor"
+    skip_missing_local_media_filter: true
+    roles_to_train_on: ["assistant"]
+
+logger:
+  log_dir: "logs/sft_qwen35_27b_stage1_vobs_bigger_mix_2906_v2"
+  wandb_enabled: false
+  tensorboard_enabled: true
+  mlflow_enabled: false
+  swanlab_enabled: false
+  monitor_gpus: true
+  wandb:
+    project: "nemo-rl"
+    name: "sft_qwen35_27b_stage1_vobs_bigger_mix_2906_v2"
+  swanlab:
+    project: "nemo-rl"
+    name: "sft_qwen35_27b_stage1_vobs_bigger_mix_2906_v2"
+  tensorboard:
+    log_dir: "logs/sft_qwen35_27b_stage1_vobs_bigger_mix_2906_v2"
+  mlflow:
+    experiment_name: "nemo-rl"
+    run_name: "sft_qwen35_27b_stage1_vobs_bigger_mix_2906_v2"
+  gpu_monitoring:
+    collection_interval: 10
+    flush_interval: 10
+
+cluster:
+  gpus_per_node: 8
+  num_nodes: 4
